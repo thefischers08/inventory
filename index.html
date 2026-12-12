@@ -30,7 +30,7 @@
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
       background: var(--bg);
       color: var(--text);
-      padding-bottom: 132px;
+      padding-bottom: 110px;
     }
 
     /* Header */
@@ -62,6 +62,8 @@
       background: #e2e8f0;
       color: var(--muted);
       font-weight: 600;
+      cursor: pointer;
+      border: none;
     }
     .sync-badge.ok { background: #dcfce7; color: #166534; }
     .sync-badge.busy { background: #fef3c7; color: #92400e; }
@@ -182,7 +184,7 @@
     .item-card.low-stock { border-left: 4px solid var(--warn); }
     .item-card.expired { border-left: 4px solid var(--danger); }
 
-    .item-info { flex: 1; min-width: 0; }
+    .item-info { flex: 1; min-width: 0; cursor: pointer; }
     .item-title {
       font-weight: 700;
       font-size: 1rem;
@@ -279,7 +281,7 @@
       border-top: 1px solid var(--border);
       display: grid;
       grid-template-columns: repeat(3, 1fr);
-      padding: 6px 8px 46px;
+      padding: 8px 8px calc(8px + env(safe-area-inset-bottom));
       z-index: 20;
     }
 
@@ -334,7 +336,7 @@
       max-height: 92vh;
       overflow-y: auto;
       border-radius: 18px 18px 0 0;
-      padding: 18px 18px 54px;
+      padding: 18px 18px calc(22px + env(safe-area-inset-bottom));
       box-shadow: 0 -4px 20px rgba(0, 0, 0, 0.15);
     }
     @media (min-width: 600px) {
@@ -446,7 +448,7 @@
   <header>
     <div class="brand">
       <span>🥫 PantryScan</span>
-      <span id="syncStatus" class="sync-badge">Connecting...</span>
+      <button type="button" id="syncStatus" class="sync-badge" title="Tap for sync details">Ready</button>
     </div>
     <div style="display:flex; gap:6px;">
       <button type="button" class="icon-btn" id="btnSyncNow" title="Sync with Google Sheets">↻ Sync</button>
@@ -619,6 +621,10 @@
         <label for="settingOffLookup" style="margin:0; color:var(--text);">Enable Open Food Facts barcode name lookup</label>
       </div>
 
+      <div id="syncDiagBox" style="font-size:0.8rem; color:var(--muted); background:#f8fafc; border:1px solid var(--border); padding:8px 10px; border-radius:8px; margin-bottom:10px;">
+        Last Sync: Not yet run
+      </div>
+
       <div class="modal-actions">
         <button type="button" class="btn-secondary" id="btnLoadDemo">Load Sample Data</button>
         <button type="button" class="btn-primary" id="btnSaveSettings">Save Settings</button>
@@ -654,5 +660,667 @@
       let cameraStream = null;
       let scanTimer = null;
       let focusRingTimer = null;
+      let isSyncing = false;
+      let lastSyncNote = 'Not yet synced';
 
       // --- DOM HELPERS ---
+      const $ = id => document.getElementById(id);
+
+      function loadJson(key, fallback) {
+        try {
+          const raw = localStorage.getItem(key);
+          return raw ? JSON.parse(raw) : fallback;
+        } catch {
+          return fallback;
+        }
+      }
+
+      function saveLocal() {
+        localStorage.setItem(STORAGE_ITEMS, JSON.stringify(items));
+        localStorage.setItem(STORAGE_DELETED, JSON.stringify(deletedIds));
+        localStorage.setItem(STORAGE_CART_CHECKED, JSON.stringify([...cartChecked]));
+      }
+
+      function uid() {
+        return 'it_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
+      }
+
+      function escapeHtml(str) {
+        return String(str || '').replace(/[&<>"']/g, c => ({
+          '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+        }[c]));
+      }
+
+      // --- TIMEOUT-SAFE FETCH FOR GOOGLE APPS SCRIPT ---
+      async function fetchWithTimeout(url, options = {}, timeoutMs = 10000) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+          return await fetch(url, {
+            ...options,
+            redirect: 'follow',
+            cache: 'no-store',
+            signal: controller.signal
+          });
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+
+      // --- DATE & EXPIRY HELPERS ---
+      function getExpiryStatus(expiryStr) {
+        if (!expiryStr) return { state: 'none', label: '' };
+        const today = new Date();
+        today.setHours(0, 0, 0, 0);
+        const exp = new Date(expiryStr + 'T00:00:00');
+        if (isNaN(exp.getTime())) return { state: 'none', label: '' };
+        const diffDays = Math.round((exp - today) / 86400000);
+        if (diffDays < 0) return { state: 'expired', label: `Expired ${Math.abs(diffDays)}d ago` };
+        if (diffDays === 0) return { state: 'soon', label: 'Expires today' };
+        if (diffDays <= 7) return { state: 'soon', label: `Expires in ${diffDays}d` };
+        return { state: 'ok', label: `Exp: ${expiryStr}` };
+      }
+
+      // --- RENDER INVENTORY & SHOPPING LIST ---
+      function render() {
+        let lowCount = 0;
+        let expCount = 0;
+        const lowItems = [];
+
+        items.forEach(it => {
+          const isLow = Number(it.qty) < Number(it.minQty);
+          if (isLow) {
+            lowCount++;
+            lowItems.push(it);
+          }
+          const expStatus = getExpiryStatus(it.expiry);
+          if (expStatus.state === 'expired' || expStatus.state === 'soon') {
+            expCount++;
+          }
+        });
+
+        $('statTotal').textContent = items.length;
+        $('statLow').textContent = lowCount;
+        $('statExpiring').textContent = expCount;
+
+        const badge = $('shopBadge');
+        if (lowCount > 0) {
+          badge.textContent = lowCount;
+          badge.classList.remove('hidden');
+        } else {
+          badge.classList.add('hidden');
+        }
+
+        const q = searchQuery.trim().toLowerCase();
+        const filtered = items.filter(it => {
+          if (activeZone !== 'All' && it.zone !== activeZone) return false;
+          if (!q) return true;
+          return (
+            (it.name && it.name.toLowerCase().includes(q)) ||
+            (it.category && it.category.toLowerCase().includes(q)) ||
+            (it.barcode && it.barcode.toLowerCase().includes(q))
+          );
+        });
+
+        filtered.sort((a, b) => a.name.localeCompare(b.name));
+
+        const invList = $('inventoryList');
+        if (filtered.length === 0) {
+          invList.innerHTML = `<div class="empty-state">No items found.<br>Tap <b>📷 Scan</b> or <b>➕ Add Item</b> to start.</div>`;
+        } else {
+          invList.innerHTML = filtered.map(it => {
+            const isLow = Number(it.qty) < Number(it.minQty);
+            const exp = getExpiryStatus(it.expiry);
+            const cardClass = exp.state === 'expired' ? 'expired' : (isLow ? 'low-stock' : '');
+            return `
+              <div class="item-card ${cardClass}" data-id="${escapeHtml(it.id)}">
+                <div class="item-info" data-action="edit">
+                  <div class="item-title">${escapeHtml(it.name)}</div>
+                  <div class="item-meta">
+                    <span class="tag zone">${escapeHtml(it.zone)}</span>
+                    ${it.category ? `<span class="tag">${escapeHtml(it.category)}</span>` : ''}
+                    ${isLow ? `<span class="tag warn">Low (Min ${it.minQty})</span>` : ''}
+                    ${exp.label ? `<span class="tag ${exp.state === 'expired' ? 'danger' : (exp.state === 'soon' ? 'warn' : '')}">${escapeHtml(exp.label)}</span>` : ''}
+                  </div>
+                </div>
+                <div class="qty-controls">
+                  <button type="button" class="step-btn" data-action="dec" aria-label="Decrease">−</button>
+                  <div class="qty-display">${it.qty} <small style="font-weight:400;color:var(--muted)">${escapeHtml(it.unit)}</small></div>
+                  <button type="button" class="step-btn" data-action="inc" aria-label="Increase">+</button>
+                </div>
+              </div>
+            `;
+          }).join('');
+        }
+
+        const shopList = $('shoppingList');
+        if (lowItems.length === 0) {
+          shopList.innerHTML = `<div class="empty-state">🎉 Everything is stocked above minimum levels!</div>`;
+        } else {
+          shopList.innerHTML = lowItems.map(it => {
+            const needed = Math.max(1, Number(it.minQty) - Number(it.qty));
+            const isChecked = cartChecked.has(it.id);
+            return `
+              <div class="shop-card ${isChecked ? 'checked' : ''}" data-id="${escapeHtml(it.id)}">
+                <label class="shop-left">
+                  <input type="checkbox" class="shop-checkbox" data-action="toggle-cart" ${isChecked ? 'checked' : ''} />
+                  <div>
+                    <div style="font-weight:700;">${escapeHtml(it.name)}</div>
+                    <div style="font-size:0.8rem; color:var(--muted);">
+                      Have ${it.qty} / Min ${it.minQty} ${escapeHtml(it.unit)} • <b>Buy ${needed}</b> (${escapeHtml(it.zone)})
+                    </div>
+                  </div>
+                </label>
+                <button type="button" class="icon-btn" data-action="edit">Edit</button>
+              </div>
+            `;
+          }).join('');
+        }
+      }
+
+      // --- EVENT DELEGATION FOR LISTS ---
+      $('inventoryList').addEventListener('click', e => {
+        const card = e.target.closest('.item-card');
+        if (!card) return;
+        const id = card.dataset.id;
+        const actionEl = e.target.closest('[data-action]');
+        if (!actionEl) return;
+
+        const action = actionEl.dataset.action;
+        if (action === 'inc') adjustQty(id, 1);
+        else if (action === 'dec') adjustQty(id, -1);
+        else if (action === 'edit') openItemModal(id);
+      });
+
+      $('shoppingList').addEventListener('click', e => {
+        const card = e.target.closest('.shop-card');
+        if (!card) return;
+        const id = card.dataset.id;
+        const actionEl = e.target.closest('[data-action]');
+        if (!actionEl) return;
+
+        if (actionEl.dataset.action === 'toggle-cart') {
+          if (cartChecked.has(id)) cartChecked.delete(id);
+          else cartChecked.add(id);
+          saveLocal();
+          render();
+        } else if (actionEl.dataset.action === 'edit') {
+          openItemModal(id);
+        }
+      });
+
+      function adjustQty(id, delta) {
+        const item = items.find(i => i.id === id);
+        if (!item) return;
+        item.qty = Math.max(0, Number((Number(item.qty) + delta).toFixed(2)));
+        item.updatedAt = new Date().toISOString();
+        saveLocal();
+        render();
+        pushSingleItem(item);
+      }
+
+      $('btnRestockChecked').addEventListener('click', () => {
+        if (cartChecked.size === 0) return;
+        const now = new Date().toISOString();
+        items.forEach(it => {
+          if (cartChecked.has(it.id)) {
+            if (Number(it.qty) < Number(it.minQty)) {
+              it.qty = Number(it.minQty);
+              it.updatedAt = now;
+            }
+          }
+        });
+        cartChecked.clear();
+        saveLocal();
+        render();
+        syncWithSheets(true);
+      });
+
+      // --- NAVIGATION & FILTERS ---
+      document.querySelectorAll('.nav-btn[data-tab]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          document.querySelectorAll('.nav-btn[data-tab]').forEach(b => b.classList.remove('active'));
+          btn.classList.add('active');
+          const tab = btn.dataset.tab;
+          $('viewInventory').classList.toggle('hidden', tab !== 'inventory');
+          $('viewShopping').classList.toggle('hidden', tab !== 'shopping');
+        });
+      });
+
+      $('zonePills').addEventListener('click', e => {
+        const pill = e.target.closest('.pill');
+        if (!pill) return;
+        document.querySelectorAll('.pill').forEach(p => p.classList.remove('active'));
+        pill.classList.add('active');
+        activeZone = pill.dataset.zone;
+        render();
+      });
+
+      $('searchInput').addEventListener('input', e => {
+        searchQuery = e.target.value;
+        render();
+      });
+
+      // --- BARCODE CAMERA, TAP-TO-FOCUS & OPEN FOOD FACTS LOOKUP ---
+      async function startCameraScanner() {
+        const container = $('scannerContainer');
+        const video = $('scannerVideo');
+        const msg = $('scannerMsg');
+
+        if (!('BarcodeDetector' in window)) {
+          msg.textContent = 'Live camera BarcodeDetector is not supported in this browser. Enter barcode manually or use a Bluetooth scanner, then tap Lookup.';
+          return;
+        }
+
+        try {
+          stopCameraScanner();
+          cameraStream = await navigator.mediaDevices.getUserMedia({
+            video: {
+              facingMode: 'environment',
+              width: { ideal: 1280 },
+              height: { ideal: 720 },
+              advanced: [{ focusMode: 'continuous' }]
+            },
+            audio: false
+          });
+          video.srcObject = cameraStream;
+          await video.play();
+          container.classList.add('active');
+          msg.textContent = 'Point camera at barcode • Tap video to focus';
+
+          const detector = new BarcodeDetector({
+            formats: ['upc_a', 'upc_e', 'ean_13', 'ean_8', 'code_128']
+          });
+
+          scanTimer = setInterval(async () => {
+            if (video.readyState < 2) return;
+            try {
+              const codes = await detector.detect(video);
+              if (codes && codes.length > 0) {
+                const code = codes[0].rawValue;
+                stopCameraScanner();
+                handleScannedBarcode(code);
+              }
+            } catch { /* ignore frame errors */ }
+          }, 300);
+        } catch (err) {
+          msg.textContent = 'Camera unavailable (' + err.message + '). Type barcode manually.';
+        }
+      }
+
+      async function tapToFocusCamera(e) {
+        if (!cameraStream) return;
+        const container = $('scannerContainer');
+        const ring = $('focusRing');
+        const rect = container.getBoundingClientRect();
+
+        const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+        const clientY = e.touches ? e.touches[0].clientY : e.clientY;
+        const pxX = Math.max(0, Math.min(rect.width, clientX - rect.left));
+        const pxY = Math.max(0, Math.min(rect.height, clientY - rect.top));
+
+        const normX = Number((pxX / rect.width).toFixed(3));
+        const normY = Number((pxY / rect.height).toFixed(3));
+
+        clearTimeout(focusRingTimer);
+        ring.style.left = pxX + 'px';
+        ring.style.top = pxY + 'px';
+        ring.classList.remove('locked');
+        ring.classList.add('active');
+
+        const track = cameraStream.getVideoTracks()[0];
+        if (track && typeof track.getCapabilities === 'function' && typeof track.applyConstraints === 'function') {
+          const caps = track.getCapabilities();
+          const modes = caps.focusMode || [];
+          try {
+            if (caps.pointsOfInterest && (modes.includes('single-shot') || modes.includes('continuous'))) {
+              await track.applyConstraints({
+                advanced: [{
+                  pointsOfInterest: [{ x: normX, y: normY }],
+                  focusMode: modes.includes('single-shot') ? 'single-shot' : 'continuous'
+                }]
+              });
+            } else if (modes.includes('continuous')) {
+              if (modes.includes('manual')) {
+                await track.applyConstraints({ advanced: [{ focusMode: 'manual' }] });
+              }
+              await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] });
+            }
+          } catch { /* ignore unsupported constraints */ }
+        }
+
+        ring.classList.add('locked');
+        focusRingTimer = setTimeout(() => {
+          ring.classList.remove('active', 'locked');
+        }, 900);
+      }
+
+      $('scannerContainer').addEventListener('click', tapToFocusCamera);
+
+      function stopCameraScanner() {
+        if (scanTimer) {
+          clearInterval(scanTimer);
+          scanTimer = null;
+        }
+        clearTimeout(focusRingTimer);
+        $('focusRing').classList.remove('active', 'locked');
+        if (cameraStream) {
+          cameraStream.getTracks().forEach(t => t.stop());
+          cameraStream = null;
+        }
+        $('scannerContainer').classList.remove('active');
+      }
+
+      async function handleScannedBarcode(code) {
+        $('fieldBarcode').value = code;
+        const existing = items.find(i => i.barcode === code);
+        if (existing) {
+          $('scannerMsg').textContent = `Matched existing item: ${existing.name}`;
+          populateForm(existing);
+          return;
+        }
+        if (settings.offLookup) {
+          await lookupOpenFoodFacts(code);
+        } else {
+          $('scannerMsg').textContent = `Barcode ${code} captured.`;
+        }
+      }
+
+      async function lookupOpenFoodFacts(code) {
+        const clean = String(code || '').trim();
+        if (!clean) return;
+        const msg = $('scannerMsg');
+        msg.textContent = `Looking up ${clean} on Open Food Facts...`;
+
+        try {
+          const res = await fetchWithTimeout(`https://world.openfoodfacts.org/api/v2/product/${encodeURIComponent(clean)}.json?fields=product_name,brands,categories_tags_en`, {}, 8000);
+          const data = await res.json();
+          if (data && data.status === 1 && data.product) {
+            const p = data.product;
+            const brand = p.brands ? p.brands.split(',')[0].trim() : '';
+            const title = p.product_name || '';
+            const fullName = [brand, title].filter(Boolean).join(' - ');
+            if (fullName && !$('fieldName').value) {
+              $('fieldName').value = fullName;
+            }
+            if (Array.isArray(p.categories_tags_en) && p.categories_tags_en.length > 0) {
+              $('fieldCategory').value = p.categories_tags_en[0].replace(/-/g, ' ');
+            }
+            msg.textContent = fullName ? `Found: ${fullName}` : 'Product found, please enter name.';
+          } else {
+            msg.textContent = 'Barcode not found in Open Food Facts. Enter details manually.';
+          }
+        } catch {
+          msg.textContent = 'Lookup failed (offline?). Enter product details manually.';
+        }
+      }
+
+      // --- MODAL MANAGEMENT ---
+      function populateForm(item) {
+        $('fieldId').value = item ? item.id : '';
+        $('fieldBarcode').value = item ? (item.barcode || '') : '';
+        $('fieldName').value = item ? item.name : '';
+        $('fieldZone').value = item ? item.zone : (activeZone !== 'All' ? activeZone : 'Pantry');
+        $('fieldCategory').value = item ? (item.category || 'General') : 'General';
+        $('fieldQty').value = item ? item.qty : 1;
+        $('fieldMinQty').value = item ? item.minQty : 1;
+        $('fieldUnit').value = item ? (item.unit || 'pcs') : 'pcs';
+        $('fieldExpiry').value = item ? (item.expiry || '') : '';
+
+        $('itemModalTitle').textContent = item ? 'Edit Item' : 'Add Inventory Item';
+        $('btnDeleteItem').classList.toggle('hidden', !item);
+      }
+
+      function openItemModal(editId = null, autoScan = false) {
+        const item = editId ? items.find(i => i.id === editId) : null;
+        populateForm(item);
+        $('scannerMsg').textContent = '';
+        $('itemModal').classList.add('open');
+        if (autoScan) {
+          startCameraScanner();
+        }
+      }
+
+      function closeItemModal() {
+        stopCameraScanner();
+        $('itemModal').classList.remove('open');
+      }
+
+      $('btnAddManual').addEventListener('click', () => openItemModal(null, false));
+      $('btnQuickScan').addEventListener('click', () => openItemModal(null, true));
+      $('btnCloseItemModal').addEventListener('click', closeItemModal);
+      $('btnCancelItem').addEventListener('click', closeItemModal);
+
+      $('btnToggleCam').addEventListener('click', () => {
+        if (cameraStream) stopCameraScanner();
+        else startCameraScanner();
+      });
+
+      $('btnLookupBarcode').addEventListener('click', () => {
+        lookupOpenFoodFacts($('fieldBarcode').value);
+      });
+
+      $('itemForm').addEventListener('submit', e => {
+        e.preventDefault();
+        const id = $('fieldId').value || uid();
+        const record = {
+          id,
+          barcode: $('fieldBarcode').value.trim(),
+          name: $('fieldName').value.trim(),
+          zone: $('fieldZone').value,
+          category: $('fieldCategory').value.trim() || 'General',
+          qty: Number($('fieldQty').value) || 0,
+          minQty: Number($('fieldMinQty').value) || 0,
+          unit: $('fieldUnit').value.trim() || 'pcs',
+          expiry: $('fieldExpiry').value,
+          updatedAt: new Date().toISOString()
+        };
+
+        const idx = items.findIndex(i => i.id === id);
+        if (idx >= 0) items[idx] = record;
+        else items.push(record);
+
+        saveLocal();
+        render();
+        closeItemModal();
+        pushSingleItem(record);
+      });
+
+      $('btnDeleteItem').addEventListener('click', () => {
+        const id = $('fieldId').value;
+        if (!id) return;
+        items = items.filter(i => i.id !== id);
+        deletedIds.push(id);
+        cartChecked.delete(id);
+        saveLocal();
+        render();
+        closeItemModal();
+        deleteRemoteItem(id);
+      });
+
+      // --- SETTINGS MODAL ---
+      $('btnOpenSettings').addEventListener('click', () => {
+        $('settingScriptUrl').value = settings.scriptUrl || '';
+        $('settingOffLookup').checked = settings.offLookup !== false;
+        $('syncDiagBox').textContent = 'Sync Status: ' + lastSyncNote;
+        $('settingsModal').classList.add('open');
+      });
+
+      $('syncStatus').addEventListener('click', () => {
+        $('btnOpenSettings').click();
+      });
+
+      $('btnCloseSettings').addEventListener('click', () => $('settingsModal').classList.remove('open'));
+
+      $('btnSaveSettings').addEventListener('click', () => {
+        const enteredUrl = $('settingScriptUrl').value.trim();
+        settings.scriptUrl = enteredUrl || DEFAULT_SCRIPT_URL;
+        settings.offLookup = $('settingOffLookup').checked;
+        localStorage.setItem(STORAGE_SETTINGS, JSON.stringify(settings));
+        $('settingsModal').classList.remove('open');
+        if (settings.scriptUrl) syncWithSheets(true);
+        else setSyncBadge('', 'Local Only', 'No script URL configured');
+      });
+
+      $('btnLoadDemo').addEventListener('click', () => {
+        const now = new Date().toISOString();
+        const inThreeDays = new Date(Date.now() + 3 * 86400000).toISOString().slice(0, 10);
+        items = [
+          { id: uid(), barcode: '041196010121', name: 'Organic Black Beans', zone: 'Pantry', category: 'Canned', qty: 1, minQty: 3, unit: 'cans', expiry: '2027-08-15', updatedAt: now },
+          { id: uid(), barcode: '036632026347', name: 'Whole Milk', zone: 'Fridge', category: 'Dairy', qty: 1, minQty: 1, unit: 'gal', expiry: inThreeDays, updatedAt: now },
+          { id: uid(), barcode: '070470003023', name: 'Frozen Blueberries', zone: 'Freezer', category: 'Fruit', qty: 2, minQty: 1, unit: 'bags', expiry: '2027-02-01', updatedAt: now },
+          { id: uid(), barcode: '011110856012', name: 'Jasmine Rice (20 lb)', zone: 'Bulk', category: 'Grains', qty: 0, minQty: 1, unit: 'bag', expiry: '2028-01-10', updatedAt: now }
+        ];
+        saveLocal();
+        render();
+        $('settingsModal').classList.remove('open');
+      });
+
+      // --- TWO-WAY GOOGLE SHEETS SYNC (TIMEOUT & MOBILE-REDIRECT SAFE) ---
+      function setSyncBadge(state, text, note = '') {
+        const el = $('syncStatus');
+        el.className = 'sync-badge ' + state;
+        el.textContent = text;
+        if (note) lastSyncNote = note;
+        const diag = $('syncDiagBox');
+        if (diag) diag.textContent = 'Sync Status: ' + lastSyncNote;
+      }
+
+      async function postToSheets(payload) {
+        try {
+          const res = await fetchWithTimeout(settings.scriptUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+            body: JSON.stringify(payload)
+          }, 10000);
+          return await res.json();
+        } catch (err) {
+          // Fallback for mobile WebViews that drop POST bodies on 302 redirects
+          if (err && err.name !== 'AbortError') {
+            await fetchWithTimeout(settings.scriptUrl, {
+              method: 'POST',
+              mode: 'no-cors',
+              headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+              body: JSON.stringify(payload)
+            }, 10000);
+            return { ok: true, opaque: true };
+          }
+          throw err;
+        }
+      }
+
+      async function pushSingleItem(item) {
+        if (!settings.scriptUrl) return;
+        setSyncBadge('busy', 'Saving...');
+        try {
+          const data = await postToSheets({ action: 'upsert', item });
+          if (data && data.ok) {
+            setSyncBadge('ok', 'Synced', `Saved "${item.name}" at ${new Date().toLocaleTimeString()}`);
+          } else {
+            setSyncBadge('err', 'Sync Err', (data && data.error) || 'Unexpected response');
+          }
+        } catch (err) {
+          const reason = err.name === 'AbortError' ? 'Request timed out (10s)' : (err.message || 'Network error');
+          setSyncBadge('err', 'Offline', reason);
+        }
+      }
+
+      async function deleteRemoteItem(id) {
+        if (!settings.scriptUrl) return;
+        setSyncBadge('busy', 'Deleting...');
+        try {
+          const data = await postToSheets({ action: 'delete', id });
+          if (data && data.ok) {
+            deletedIds = deletedIds.filter(d => d !== id);
+            saveLocal();
+            setSyncBadge('ok', 'Synced', `Deleted item at ${new Date().toLocaleTimeString()}`);
+          } else {
+            setSyncBadge('err', 'Sync Err', (data && data.error) || 'Delete failed');
+          }
+        } catch (err) {
+          const reason = err.name === 'AbortError' ? 'Request timed out (10s)' : (err.message || 'Network error');
+          setSyncBadge('err', 'Offline', reason);
+        }
+      }
+
+      async function syncWithSheets(forcePush = false) {
+        if (!settings.scriptUrl) {
+          setSyncBadge('', 'Local Only', 'No script URL set');
+          return;
+        }
+        if (isSyncing) return;
+        isSyncing = true;
+        setSyncBadge('busy', 'Syncing...');
+
+        try {
+          // On normal page reload (forcePush = false), use fast GET first so 302 redirects never hang
+          if (!forcePush && deletedIds.length === 0) {
+            const sep = settings.scriptUrl.includes('?') ? '&' : '?';
+            const getRes = await fetchWithTimeout(`${settings.scriptUrl}${sep}action=list&t=${Date.now()}`, {
+              method: 'GET'
+            }, 10000);
+            const getData = await getRes.json();
+
+            if (getData && getData.ok && Array.isArray(getData.items)) {
+              // Merge server items with any local-only items not yet on server
+              const merged = new Map();
+              getData.items.forEach(srv => merged.set(String(srv.id), srv));
+              let hasLocalNewer = false;
+
+              items.forEach(loc => {
+                const srv = merged.get(String(loc.id));
+                if (!srv || String(loc.updatedAt) > String(srv.updatedAt)) {
+                  merged.set(String(loc.id), loc);
+                  hasLocalNewer = true;
+                }
+              });
+
+              items = Array.from(merged.values());
+              saveLocal();
+              render();
+              setSyncBadge('ok', 'Synced', `Pulled ${items.length} items at ${new Date().toLocaleTimeString()}`);
+
+              // Background push if local device had newer offline edits
+              if (hasLocalNewer) {
+                postToSheets({ action: 'sync_all', items, deletedIds: [] }).catch(() => {});
+              }
+              return;
+            }
+          }
+
+          // Full two-way merge when manually pressing Sync or clearing pending deletions
+          const data = await postToSheets({ action: 'sync_all', items, deletedIds });
+          if (data && data.ok) {
+            if (Array.isArray(data.items)) {
+              items = data.items;
+            }
+            deletedIds = [];
+            saveLocal();
+            render();
+            setSyncBadge('ok', 'Synced', `Two-way synced at ${new Date().toLocaleTimeString()}`);
+          } else {
+            setSyncBadge('err', 'Sync Err', (data && data.error) || 'Sync returned an error');
+          }
+        } catch (err) {
+          const reason = err.name === 'AbortError'
+            ? 'Timed out after 10s — check that Apps Script is deployed as "Anyone"'
+            : (err.message || 'Network/CORS error');
+          setSyncBadge('err', 'Sync Err', reason);
+        } finally {
+          isSyncing = false;
+        }
+      }
+
+      $('btnSyncNow').addEventListener('click', () => syncWithSheets(true));
+
+      // --- INITIALIZE ---
+      render();
+      if (settings.scriptUrl) {
+        syncWithSheets(false);
+      } else {
+        setSyncBadge('', 'Local Only');
+      }
+    })();
+  </script>
+</body>
+</html>
