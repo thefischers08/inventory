@@ -379,6 +379,18 @@
       gap: 6px;
     }
 
+    /* Duplicate Match Banner */
+    .dup-banner {
+      background: #eff6ff;
+      border: 1px solid #bfdbfe;
+      color: #1e40af;
+      padding: 9px 12px;
+      border-radius: 10px;
+      font-size: 0.83rem;
+      font-weight: 600;
+      margin-bottom: 12px;
+    }
+
     /* Camera Viewport + Tap-to-Focus Reticle */
     #scannerContainer {
       display: none;
@@ -535,6 +547,7 @@
         <div id="focusRing" class="focus-ring"></div>
       </div>
       <div id="scannerMsg" style="font-size:0.8rem; color:var(--muted); margin-bottom:10px;"></div>
+      <div id="dupBanner" class="dup-banner hidden"></div>
 
       <form id="itemForm">
         <input type="hidden" id="fieldId" />
@@ -594,7 +607,7 @@
         <div class="modal-actions">
           <button type="button" class="btn-danger hidden" id="btnDeleteItem">Delete</button>
           <button type="button" class="btn-secondary" id="btnCancelItem">Cancel</button>
-          <button type="submit" class="btn-primary">Save Item</button>
+          <button type="submit" class="btn-primary" id="btnSaveItem">Save Item</button>
         </div>
       </form>
     </div>
@@ -691,6 +704,36 @@
         }[c]));
       }
 
+      // Normalize barcodes so 12-digit UPC-A and 13-digit EAN-13 (leading zero) match reliably
+      function normalizeBarcode(code) {
+        const raw = String(code || '').trim();
+        if (!raw) return '';
+        const digits = raw.replace(/\D/g, '');
+        if (digits.length >= 6) {
+          return digits.replace(/^0+/, '') || '0';
+        }
+        return raw.toLowerCase();
+      }
+
+      // Find an existing item by normalized barcode or exact name+zone
+      function findExistingMatch({ barcode, name, zone, excludeId }) {
+        const normBc = normalizeBarcode(barcode);
+        if (normBc) {
+          const bcMatch = items.find(i => i.id !== excludeId && normalizeBarcode(i.barcode) === normBc);
+          if (bcMatch) return { item: bcMatch, reason: 'barcode' };
+        }
+        const normName = String(name || '').trim().toLowerCase();
+        if (normName) {
+          const nameMatch = items.find(i =>
+            i.id !== excludeId &&
+            String(i.name || '').trim().toLowerCase() === normName &&
+            (!zone || i.zone === zone)
+          );
+          if (nameMatch) return { item: nameMatch, reason: 'name' };
+        }
+        return null;
+      }
+
       // --- TIMEOUT-SAFE FETCH FOR GOOGLE APPS SCRIPT ---
       async function fetchWithTimeout(url, options = {}, timeoutMs = 10000) {
         const controller = new AbortController();
@@ -752,13 +795,14 @@
         }
 
         const q = searchQuery.trim().toLowerCase();
+        const qNormBc = normalizeBarcode(q);
         const filtered = items.filter(it => {
           if (activeZone !== 'All' && it.zone !== activeZone) return false;
           if (!q) return true;
           return (
             (it.name && it.name.toLowerCase().includes(q)) ||
             (it.category && it.category.toLowerCase().includes(q)) ||
-            (it.barcode && it.barcode.toLowerCase().includes(q))
+            (it.barcode && (it.barcode.toLowerCase().includes(q) || (qNormBc && normalizeBarcode(it.barcode).includes(qNormBc))))
           );
         });
 
@@ -901,7 +945,7 @@
         render();
       });
 
-      // --- BARCODE CAMERA, TAP-TO-FOCUS & OPEN FOOD FACTS LOOKUP ---
+      // --- BARCODE CAMERA, TAP-TO-FOCUS & DUPLICATE-SAFE LOOKUP ---
       async function startCameraScanner() {
         const container = $('scannerContainer');
         const video = $('scannerVideo');
@@ -939,7 +983,7 @@
               if (codes && codes.length > 0) {
                 const code = codes[0].rawValue;
                 stopCameraScanner();
-                handleScannedBarcode(code);
+                handleScannedBarcode(code, true);
               }
             } catch { /* ignore frame errors */ }
           }, 300);
@@ -1011,24 +1055,64 @@
         $('scannerContainer').classList.remove('active');
       }
 
-      async function handleScannedBarcode(code) {
-        $('fieldBarcode').value = code;
-        const existing = items.find(i => i.barcode === code);
-        if (existing) {
-          $('scannerMsg').textContent = `Matched existing item: ${existing.name}`;
+      function showDupBanner(text) {
+        const banner = $('dupBanner');
+        if (!text) {
+          banner.textContent = '';
+          banner.classList.add('hidden');
+        } else {
+          banner.textContent = text;
+          banner.classList.remove('hidden');
+        }
+      }
+
+      async function handleScannedBarcode(code, autoIncrementQty = true) {
+        const cleanCode = String(code || '').trim();
+        $('fieldBarcode').value = cleanCode;
+
+        // 1. Check normalized barcode match in existing inventory (ignoring current record if editing)
+        const currentId = $('fieldId').value;
+        const match = findExistingMatch({ barcode: cleanCode, excludeId: currentId });
+
+        if (match) {
+          const existing = match.item;
+          const oldQty = Number(existing.qty) || 0;
+          const nextQty = autoIncrementQty ? Number((oldQty + 1).toFixed(2)) : oldQty;
+
           populateForm(existing);
+          $('fieldQty').value = nextQty;
+          $('scannerMsg').textContent = '';
+          showDupBanner(
+            autoIncrementQty
+              ? `Already in ${existing.zone} (was ${oldQty} ${existing.unit}). Updated Qty to ${nextQty} — tap Update Item to save.`
+              : `Matched existing item in ${existing.zone} (${oldQty} ${existing.unit}). Editing existing record.`
+          );
           return;
         }
+
+        showDupBanner('');
+
+        // 2. Otherwise query Open Food Facts if enabled
         if (settings.offLookup) {
-          await lookupOpenFoodFacts(code);
+          await lookupOpenFoodFacts(cleanCode);
         } else {
-          $('scannerMsg').textContent = `Barcode ${code} captured.`;
+          $('scannerMsg').textContent = `Barcode ${cleanCode} captured.`;
         }
       }
 
       async function lookupOpenFoodFacts(code) {
         const clean = String(code || '').trim();
         if (!clean) return;
+
+        // Always check local inventory first before hitting Open Food Facts
+        const match = findExistingMatch({ barcode: clean, excludeId: $('fieldId').value });
+        if (match) {
+          populateForm(match.item);
+          showDupBanner(`Matched existing item in ${match.item.zone} (${match.item.qty} ${match.item.unit}). Editing existing record.`);
+          $('scannerMsg').textContent = '';
+          return;
+        }
+
         const msg = $('scannerMsg');
         msg.textContent = `Looking up ${clean} on Open Food Facts...`;
 
@@ -1046,6 +1130,24 @@
             if (Array.isArray(p.categories_tags_en) && p.categories_tags_en.length > 0) {
               $('fieldCategory').value = p.categories_tags_en[0].replace(/-/g, ' ');
             }
+
+            // Check if the resolved product name already exists in the same zone
+            const nameMatch = findExistingMatch({
+              name: $('fieldName').value,
+              zone: $('fieldZone').value,
+              excludeId: $('fieldId').value
+            });
+            if (nameMatch) {
+              const ex = nameMatch.item;
+              const nextQty = Number(((Number(ex.qty) || 0) + 1).toFixed(2));
+              populateForm(ex);
+              $('fieldBarcode').value = clean;
+              $('fieldQty').value = nextQty;
+              showDupBanner(`Matched "${ex.name}" in ${ex.zone}. Incremented Qty to ${nextQty} and linked barcode.`);
+              msg.textContent = '';
+              return;
+            }
+
             msg.textContent = fullName ? `Found: ${fullName}` : 'Product found, please enter name.';
           } else {
             msg.textContent = 'Barcode not found in Open Food Facts. Enter details manually.';
@@ -1054,6 +1156,17 @@
           msg.textContent = 'Lookup failed (offline?). Enter product details manually.';
         }
       }
+
+      // Live duplicate check when typing or pasting a barcode manually
+      $('fieldBarcode').addEventListener('change', () => {
+        const val = $('fieldBarcode').value.trim();
+        if (!val) return;
+        const match = findExistingMatch({ barcode: val, excludeId: $('fieldId').value });
+        if (match) {
+          populateForm(match.item);
+          showDupBanner(`Already in ${match.item.zone} (${match.item.qty} ${match.item.unit}). Editing existing record instead of creating a duplicate.`);
+        }
+      });
 
       // --- MODAL MANAGEMENT ---
       function populateForm(item) {
@@ -1068,6 +1181,7 @@
         $('fieldExpiry').value = item ? (item.expiry || '') : '';
 
         $('itemModalTitle').textContent = item ? 'Edit Item' : 'Add Inventory Item';
+        $('btnSaveItem').textContent = item ? 'Update Item' : 'Save Item';
         $('btnDeleteItem').classList.toggle('hidden', !item);
       }
 
@@ -1075,6 +1189,7 @@
         const item = editId ? items.find(i => i.id === editId) : null;
         populateForm(item);
         $('scannerMsg').textContent = '';
+        showDupBanner('');
         $('itemModal').classList.add('open');
         if (autoScan) {
           startCameraScanner();
@@ -1083,6 +1198,7 @@
 
       function closeItemModal() {
         stopCameraScanner();
+        showDupBanner('');
         $('itemModal').classList.remove('open');
       }
 
@@ -1102,14 +1218,33 @@
 
       $('itemForm').addEventListener('submit', e => {
         e.preventDefault();
-        const id = $('fieldId').value || uid();
+        let id = $('fieldId').value;
+        const barcodeVal = $('fieldBarcode').value.trim();
+        const nameVal = $('fieldName').value.trim();
+        const zoneVal = $('fieldZone').value;
+        let qtyVal = Number($('fieldQty').value) || 0;
+
+        // Final safeguard: if creating a new item (no id) that matches an existing barcode or name+zone, merge into it
+        if (!id) {
+          const dup = findExistingMatch({ barcode: barcodeVal, name: nameVal, zone: zoneVal });
+          if (dup) {
+            id = dup.item.id;
+            // If user didn't already auto-increment via scan banner, add entered qty to existing stock
+            if ($('dupBanner').classList.contains('hidden')) {
+              qtyVal = Number(((Number(dup.item.qty) || 0) + qtyVal).toFixed(2));
+            }
+          } else {
+            id = uid();
+          }
+        }
+
         const record = {
           id,
-          barcode: $('fieldBarcode').value.trim(),
-          name: $('fieldName').value.trim(),
-          zone: $('fieldZone').value,
+          barcode: barcodeVal,
+          name: nameVal,
+          zone: zoneVal,
           category: $('fieldCategory').value.trim() || 'General',
-          qty: Number($('fieldQty').value) || 0,
+          qty: qtyVal,
           minQty: Number($('fieldMinQty').value) || 0,
           unit: $('fieldUnit').value.trim() || 'pcs',
           expiry: $('fieldExpiry').value,
@@ -1195,7 +1330,6 @@
           }, 10000);
           return await res.json();
         } catch (err) {
-          // Fallback for mobile WebViews that drop POST bodies on 302 redirects
           if (err && err.name !== 'AbortError') {
             await fetchWithTimeout(settings.scriptUrl, {
               method: 'POST',
@@ -1215,6 +1349,12 @@
         try {
           const data = await postToSheets({ action: 'upsert', item });
           if (data && data.ok) {
+            if (data.item && data.item.id && data.item.id !== item.id) {
+              const idx = items.findIndex(i => i.id === item.id);
+              if (idx >= 0) items[idx].id = data.item.id;
+              saveLocal();
+              render();
+            }
             setSyncBadge('ok', 'Synced', `Saved "${item.name}" at ${new Date().toLocaleTimeString()}`);
           } else {
             setSyncBadge('err', 'Sync Err', (data && data.error) || 'Unexpected response');
@@ -1253,7 +1393,6 @@
         setSyncBadge('busy', 'Syncing...');
 
         try {
-          // On normal page reload (forcePush = false), use fast GET first so 302 redirects never hang
           if (!forcePush && deletedIds.length === 0) {
             const sep = settings.scriptUrl.includes('?') ? '&' : '?';
             const getRes = await fetchWithTimeout(`${settings.scriptUrl}${sep}action=list&t=${Date.now()}`, {
@@ -1262,15 +1401,28 @@
             const getData = await getRes.json();
 
             if (getData && getData.ok && Array.isArray(getData.items)) {
-              // Merge server items with any local-only items not yet on server
               const merged = new Map();
-              getData.items.forEach(srv => merged.set(String(srv.id), srv));
+              const barcodeToId = new Map();
+
+              getData.items.forEach(srv => {
+                const id = String(srv.id);
+                merged.set(id, srv);
+                const normBc = normalizeBarcode(srv.barcode);
+                if (normBc) barcodeToId.set(normBc, id);
+              });
+
               let hasLocalNewer = false;
 
               items.forEach(loc => {
-                const srv = merged.get(String(loc.id));
+                let id = String(loc.id);
+                const normBc = normalizeBarcode(loc.barcode);
+                if (!merged.has(id) && normBc && barcodeToId.has(normBc)) {
+                  id = barcodeToId.get(normBc);
+                }
+                const srv = merged.get(id);
                 if (!srv || String(loc.updatedAt) > String(srv.updatedAt)) {
-                  merged.set(String(loc.id), loc);
+                  merged.set(id, Object.assign({}, loc, { id }));
+                  if (normBc) barcodeToId.set(normBc, id);
                   hasLocalNewer = true;
                 }
               });
@@ -1280,7 +1432,6 @@
               render();
               setSyncBadge('ok', 'Synced', `Pulled ${items.length} items at ${new Date().toLocaleTimeString()}`);
 
-              // Background push if local device had newer offline edits
               if (hasLocalNewer) {
                 postToSheets({ action: 'sync_all', items, deletedIds: [] }).catch(() => {});
               }
@@ -1288,7 +1439,6 @@
             }
           }
 
-          // Full two-way merge when manually pressing Sync or clearing pending deletions
           const data = await postToSheets({ action: 'sync_all', items, deletedIds });
           if (data && data.ok) {
             if (Array.isArray(data.items)) {
